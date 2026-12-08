@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""Intermediario entre aichat y el servidor de flm que mide cada respuesta real.
+
+aichat habla con este proxy (por defecto 127.0.0.1:52626) y el proxy reenvía
+todo, sin modificarlo, al servidor de flm (127.0.0.1:52625). En cada respuesta
+de /v1/chat/completions mide:
+  - tiempo hasta el primer token (TTFT)
+  - tokens generados por segundo
+y lo guarda en ~/.cache/npu_bench.txt, que lee el monitor de conky.
+
+Variables opcionales: NPU_PROXY_PORT, NPU_FLM_HOST, NPU_FLM_PORT
+"""
+import http.client
+import json
+import os
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+PUERTO = int(os.environ.get("NPU_PROXY_PORT", "52626"))
+FLM_HOST = os.environ.get("NPU_FLM_HOST", "127.0.0.1")
+FLM_PORT = int(os.environ.get("NPU_FLM_PORT", "52625"))
+RESULTADO = os.path.expanduser("~/.cache/npu_bench.txt")
+SALTO = {"connection", "keep-alive", "transfer-encoding", "content-length",
+         "proxy-connection", "upgrade", "te", "trailer"}
+
+
+def guardar(contenido):
+    """Escritura atómica: conky nunca lee un archivo a medias."""
+    os.makedirs(os.path.dirname(RESULTADO), exist_ok=True)
+    temporal = f"{RESULTADO}.{os.getpid()}.tmp"
+    with open(temporal, "w") as f:
+        f.write(contenido)
+    os.replace(temporal, RESULTADO)
+
+
+class Medidor:
+    """Analiza los eventos SSE de una respuesta en streaming."""
+
+    def __init__(self, inicio, modelo):
+        self.inicio, self.modelo = inicio, modelo
+        self.primero = self.ultimo = None
+        self.trozos = 0
+        self.tokens_servidor = None
+        self.pendiente = b""
+
+    def alimentar(self, datos):
+        self.pendiente += datos
+        while b"\n" in self.pendiente:
+            linea, self.pendiente = self.pendiente.split(b"\n", 1)
+            self._linea(linea.decode("utf-8", "replace").strip())
+
+    def _linea(self, linea):
+        if not linea.startswith("data:"):
+            return
+        datos = linea[5:].strip()
+        if datos == "[DONE]":
+            return
+        try:
+            evento = json.loads(datos)
+        except ValueError:
+            return
+        self.modelo = evento.get("model") or self.modelo
+        uso = evento.get("usage") or {}
+        if uso.get("completion_tokens"):
+            self.tokens_servidor = uso["completion_tokens"]
+        for opcion in evento.get("choices") or []:
+            delta = opcion.get("delta") or {}
+            if delta.get("content") or delta.get("reasoning_content"):
+                ahora = time.perf_counter()
+                self.primero = self.primero or ahora
+                self.ultimo = ahora
+                self.trozos += 1
+
+    def informar(self):
+        if self.primero is None:
+            return
+        tokens = self.tokens_servidor or self.trozos
+        ttft = (self.primero - self.inicio) * 1000
+        duracion = self.ultimo - self.primero
+        tps = (tokens - 1) / duracion if tokens > 1 and duracion > 0 else 0.0
+        exacto = int(self.tokens_servidor is not None)
+        guardar(f"ok {int(time.time())} {self.modelo} {ttft:.0f} {tps:.2f} {tokens} {exacto}\n")
+
+
+class Proxy(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def _reenviar(self):
+        longitud = int(self.headers.get("Content-Length") or 0)
+        cuerpo = self.rfile.read(longitud) if longitud else None
+        cabeceras = {k: v for k, v in self.headers.items() if k.lower() not in SALTO | {"host"}}
+
+        medir = self.command == "POST" and self.path.rstrip("/").endswith("/chat/completions")
+        modelo, en_stream = "?", False
+        if medir and cuerpo:
+            try:
+                peticion = json.loads(cuerpo)
+                modelo = peticion.get("model", "?")
+                en_stream = bool(peticion.get("stream"))
+            except ValueError:
+                medir = False
+
+        inicio = time.perf_counter()
+        try:
+            conexion = http.client.HTTPConnection(FLM_HOST, FLM_PORT, timeout=600)
+            conexion.request(self.command, self.path, body=cuerpo, headers=cabeceras)
+            respuesta = conexion.getresponse()
+        except OSError as e:
+            self.send_error(502, f"flm no responde en {FLM_HOST}:{FLM_PORT} ({e})")
+            return
+
+        self.send_response(respuesta.status, respuesta.reason)
+        for k, v in respuesta.getheaders():
+            if k.lower() not in SALTO:
+                self.send_header(k, v)
+        self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+
+        medidor = Medidor(inicio, modelo) if medir and en_stream and respuesta.status == 200 else None
+        completo = b""
+        try:
+            while True:
+                datos = respuesta.read1(65536)
+                if not datos:
+                    break
+                if medidor:
+                    medidor.alimentar(datos)
+                elif medir:
+                    completo += datos
+                self.wfile.write(f"{len(datos):X}\r\n".encode() + datos + b"\r\n")
+                self.wfile.flush()
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # aichat canceló la respuesta (Ctrl+C)
+        finally:
+            conexion.close()
+
+        try:
+            if medidor:
+                medidor.informar()
+            elif medir and respuesta.status == 200 and completo:
+                # Respuesta sin streaming: solo hay tiempo total
+                total = time.perf_counter() - inicio
+                uso = json.loads(completo).get("usage") or {}
+                tokens = uso.get("completion_tokens")
+                if tokens:
+                    guardar(f"ok {int(time.time())} {modelo} {total * 1000:.0f} "
+                            f"{tokens / total:.2f} {tokens} 1\n")
+        except Exception:
+            pass
+
+    do_GET = do_POST = do_PUT = do_DELETE = do_OPTIONS = _reenviar
+
+
+def main():
+    servidor = ThreadingHTTPServer(("127.0.0.1", PUERTO), Proxy)
+    servidor.daemon_threads = True
+    servidor.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

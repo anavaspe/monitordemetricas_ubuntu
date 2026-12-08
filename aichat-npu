@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+"""Abre aichat y pone a cero las métricas del modelo local que muestra conky.
+
+- Escribe "cero" en ~/.cache/npu_bench.txt: el monitor muestra 0 tok/s y 0 ms
+  hasta que hables con el modelo.
+- Arranca npu-proxy en segundo plano si no está en marcha. Es el intermediario
+  que mide cada respuesta real que el modelo envía a aichat.
+- Abre aichat con los mismos argumentos que recibe este script.
+"""
+import os
+import socket
+import subprocess
+import sys
+import time
+
+PUERTO_PROXY = int(os.environ.get("NPU_PROXY_PORT", "52626"))
+RESULTADO = os.path.expanduser("~/.cache/npu_bench.txt")
+PROXY = os.path.join(os.path.dirname(os.path.realpath(__file__)), "npu-proxy")
+ROJO, FIN = "\033[38;5;203m", "\033[0m"
+
+
+def proxy_activo():
+    try:
+        with socket.create_connection(("127.0.0.1", PUERTO_PROXY), timeout=0.3):
+            return True
+    except OSError:
+        return False
+
+
+def arrancar_proxy():
+    if proxy_activo():
+        return
+    subprocess.Popen(
+        [sys.executable, PROXY],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    for _ in range(30):  # espera hasta 3 s a que escuche
+        if proxy_activo():
+            return
+        time.sleep(0.1)
+    print(f"{ROJO}No se pudo arrancar npu-proxy en el puerto {PUERTO_PROXY}.{FIN}")
+
+
+def poner_a_cero():
+    os.makedirs(os.path.dirname(RESULTADO), exist_ok=True)
+    temporal = RESULTADO + ".tmp"
+    with open(temporal, "w") as f:
+        f.write(f"cero {int(time.time())} -\n")
+    os.replace(temporal, RESULTADO)
+
+
+def main():
+    arrancar_proxy()
+    poner_a_cero()
+    try:
+        os.execvp("aichat", ["aichat", *sys.argv[1:]])
+    except FileNotFoundError:
+        print(f"{ROJO}No se encuentra aichat en el PATH.{FIN}")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

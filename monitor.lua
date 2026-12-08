@@ -13,6 +13,7 @@ local FUENTE = "Inter"
 local FUENTE_MONO = "JetBrains Mono"
 local SENSORES = os.getenv("HOME") .. "/.config/conky/sensores.sh"
 local NPU_CADA = 5                -- segundos entre lecturas de la NPU
+local BENCH = os.getenv("HOME") .. "/.cache/npu_bench.txt"   -- lo escriben aichat-npu y npu-proxy
 local MUESTRAS = 40               -- puntos de cada gráfica
 
 local TXT, TXT_FUERTE, TXT_SUAVE, TXT_ETIQ = 0xe6edf3, 0xf1f5f9, 0x8a96a2, 0x9aa6b2
@@ -117,6 +118,25 @@ local function leer_npu()
   npu.temp = pedir("npu_temp")
   npu.pot = pedir("npu_power")
   if npu.pot and npu.pot > npu.pico then npu.pico = npu.pot end
+end
+
+-- Rendimiento de la última respuesta real del modelo en aichat (medido por npu-proxy)
+local function leer_bench()
+  local l = leer(BENCH)
+  if not l then return nil end
+  local estado, t, modelo, ttft, tps, tokens, exacto =
+    l:match("^(%S+)%s+(%d+)%s+(%S+)%s*(%S*)%s*(%S*)%s*(%S*)%s*(%S*)")
+  if not estado then return nil end
+  return { estado = estado, t = num(t), modelo = modelo, ttft = num(ttft),
+           tps = num(tps), tokens = num(tokens), exacto = exacto == "1" }
+end
+
+local function hace(t)
+  local s = os.time() - (t or os.time())
+  if s < 60 then return "ahora" end
+  if s < 3600 then return "hace " .. math.floor(s / 60) .. " min" end
+  if s < 86400 then return "hace " .. math.floor(s / 3600) .. " h" end
+  return "hace " .. math.floor(s / 86400) .. " d"
 end
 
 local historial = { gpu = {}, ram = {}, npu = {} }
@@ -342,6 +362,31 @@ function conky_main()
   fila(cr, x1, x2, cy + 15, "Pico", npu.pico > 0 and (coma(npu.pico, 1) .. " W") or "–")
   grafica(cr, historial.npu, x + PAD, y + H - PAD - 30, ANCHO - 2 * PAD, 30,
     math.max(npu.pico, 1), COLOR.npu)
+
+  -- Última sesión de chat: velocidad y tiempo hasta el primer token
+  local sy = cy + 50
+  cairo_move_to(cr, x + PAD, sy + 0.5)
+  cairo_line_to(cr, x + ANCHO - PAD, sy + 0.5)
+  rgba(cr, 0xffffff, 0.07)
+  cairo_set_line_width(cr, 1)
+  cairo_stroke(cr)
+
+  -- Hasta que el modelo responde en aichat, ambas métricas valen 0
+  local b = leer_bench()
+  local ok = b and b.estado == "ok"
+  local tps = ok and b.tps or 0
+  local ttft = ok and b.ttft or 0
+  texto(cr, "ÚLTIMA RESPUESTA", x + PAD, sy + 19, 10, TXT_SUAVE)
+  texto(cr, ok and hace(b.t) or "sin actividad", x + ANCHO - PAD, sy + 19, 10, TXT_SUAVE,
+    { derecha = true })
+  local mitad = x + ANCHO / 2 + 6
+  local w1 = texto(cr, fmt(tps, 1, ""), x + PAD, sy + 52, 26, TXT_FUERTE, { negrita = true })
+  texto(cr, "tok/s", x + PAD + w1 + 4, sy + 52, 12, TXT_ETIQ)
+  texto(cr, (ok and not b.exacto) and "generación (aprox.)" or "generación", x + PAD, sy + 69, 11,
+    TXT_SUAVE)
+  local w2 = texto(cr, tostring(redondo(ttft)), mitad, sy + 52, 26, TXT_FUERTE, { negrita = true })
+  texto(cr, "ms", mitad + w2 + 4, sy + 52, 12, TXT_ETIQ)
+  texto(cr, "1er token", mitad, sy + 69, 11, TXT_SUAVE)
 
   cairo_destroy(cr)
   cairo_surface_destroy(cs)
